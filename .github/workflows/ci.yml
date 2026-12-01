@@ -1,0 +1,58 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - name: Verify hardened example passes cleanly
+        run: node dist/cli.js scan examples/hardened-travel-app --fail-on medium
+
+  action-smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run action on hardened example (must pass with 100 A+)
+        id: hardened
+        uses: ./
+        with:
+          path: examples/hardened-travel-app
+          fail-on: medium
+          upload-sarif: 'false'
+
+      - name: Assert hardened outputs
+        shell: bash
+        run: |
+          if [ "${{ steps.hardened.outputs.score }}" != "100" ] || [ "${{ steps.hardened.outputs.grade }}" != "A+" ]; then
+            echo "Expected 100 (A+), got ${{ steps.hardened.outputs.score }} (${{ steps.hardened.outputs.grade }})"
+            exit 1
+          fi
+
+      - name: Run action on vulnerable example (must fail)
+        id: vulnerable
+        continue-on-error: true
+        uses: ./
+        with:
+          path: examples/vulnerable-travel-app
+          fail-on: high
+          upload-sarif: 'false'
+
+      - name: Assert vulnerable example failed
+        shell: bash
+        run: |
+          if [ "${{ steps.vulnerable.outcome }}" != "failure" ]; then
+            echo "Expected vulnerable action step to fail, got ${{ steps.vulnerable.outcome }}"
+            exit 1
+          fi

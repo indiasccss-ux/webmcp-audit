@@ -1,0 +1,98 @@
+name: 'WebMCP Security & Spec-Compliance Auditor'
+description: 'Audit WebMCP tools for W3C threat-model flaws, Chrome 147-160 spec drift, schema budgets, and tool ambiguity with SARIF 2.1.0 output.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  path:
+    description: 'Directory to scan'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Minimum severity to fail CI (critical | high | medium | low | none)'
+    required: false
+    default: 'high'
+  sarif-file:
+    description: 'Path to write SARIF 2.1.0 report for GitHub Code Scanning'
+    required: false
+    default: 'webmcp-audit.sarif'
+  upload-sarif:
+    description: 'Automatically upload SARIF to GitHub Code Scanning'
+    required: false
+    default: 'true'
+  evals-schema:
+    description: 'Optional path to webmcp-evals schema.json for drift detection'
+    required: false
+    default: ''
+
+outputs:
+  score:
+    description: 'WebMCP Readiness Score (0-100 or N/A)'
+    value: ${{ steps.audit.outputs.score }}
+  grade:
+    description: 'Readiness Letter Grade (A+ to F, or N/A)'
+    value: ${{ steps.audit.outputs.grade }}
+  sarif-file:
+    description: 'Generated SARIF file path'
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+
+    - name: Run webmcp-audit (single-pass)
+      id: audit
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_EVALS_SCHEMA: ${{ inputs.evals-schema }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        if [ ! -f "$ACTION_PATH/dist/index.js" ] && [ -f "$ACTION_PATH/package.json" ]; then
+          (cd "$ACTION_PATH" && npm ci && npm run build)
+        fi
+
+        if [ -f "$ACTION_PATH/dist/index.js" ]; then
+          AUDIT_PKG="$ACTION_PATH/dist/index.js"
+        else
+          npm install --no-save webmcp-audit@0.2.0
+          AUDIT_PKG="webmcp-audit"
+        fi
+
+        AUDIT_PKG="$AUDIT_PKG" node --input-type=module -e '
+          import fs from "node:fs";
+          const mod = await import(process.env.AUDIT_PKG);
+          const target = process.env.INPUT_PATH || ".";
+          const failOn = process.env.INPUT_FAIL_ON || "high";
+          const schemaPath = process.env.INPUT_EVALS_SCHEMA || undefined;
+          const sarifFile = process.env.INPUT_SARIF_FILE || "webmcp-audit.sarif";
+
+          const report = await mod.runStaticAudit(target, { failOn, evalsSchemaPath: schemaPath });
+          fs.writeFileSync(sarifFile, mod.formatSarif(report), "utf-8");
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, mod.formatMarkdown(report) + "\n", "utf-8");
+          }
+          if (process.env.GITHUB_OUTPUT) {
+            const scoreVal = report.score.total === null ? "N/A" : String(report.score.total);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `score=${scoreVal}\ngrade=${report.score.grade}\n`, "utf-8");
+          }
+
+          process.stdout.write(mod.formatTerminal(report));
+          if (mod.shouldFailCi(report.findings, failOn)) {
+            process.exit(1);
+          }
+        '
+
+    - name: Upload SARIF to GitHub Security
+      if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}

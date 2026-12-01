@@ -1,0 +1,264 @@
+import fs from 'node:fs/promises';
+import ts from 'typescript';
+import { scanSourceText } from './ast-scanner.js';
+import type { DiscoveredTool, JsonSchemaObject, SourcePatternHit } from '../types.js';
+
+export interface HtmlScanResult {
+  tools: DiscoveredTool[];
+  patternHits: SourcePatternHit[];
+}
+
+interface ParsedTag {
+  name: string;
+  isClosing: boolean;
+  isSelfClosing: boolean;
+  attrs: Map<string, string | true>;
+  startOffset: number;
+  endOffset: number;
+  raw: string;
+}
+
+function lineAt(content: string, index: number): number {
+  return content.slice(0, index).split('\n').length;
+}
+
+function tokenizeHtmlTags(html: string): ParsedTag[] {
+  const tags: ParsedTag[] = [];
+  let i = 0;
+
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+
+    // Skip HTML comments
+    if (html.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      i = endComment === -1 ? html.length : endComment + 3;
+      continue;
+    }
+
+    let pos = lt + 1;
+    let isClosing = false;
+    if (html[pos] === '/') {
+      isClosing = true;
+      pos++;
+    }
+
+    const nameStart = pos;
+    while (pos < html.length && /[a-zA-Z0-9:-]/.test(html[pos] ?? '')) pos++;
+    const tagName = html.slice(nameStart, pos).toLowerCase();
+    if (!tagName) {
+      i = lt + 1;
+      continue;
+    }
+
+    const attrs = new Map<string, string | true>();
+    let quote: '"' | "'" | null = null;
+    let isSelfClosing = false;
+
+    while (pos < html.length) {
+      const ch = html[pos]!;
+      if (quote) {
+        if (ch === quote) quote = null;
+        pos++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        pos++;
+        continue;
+      }
+      if (ch === '>') {
+        if (html[pos - 1] === '/') isSelfClosing = true;
+        pos++;
+        break;
+      }
+      if (/\s/.test(ch)) {
+        pos++;
+        continue;
+      }
+
+      // Read attribute name
+      const attrStart = pos;
+      while (pos < html.length && !/[\s=/>"']/.test(html[pos] ?? '')) pos++;
+      const attrName = html.slice(attrStart, pos).toLowerCase();
+      if (!attrName) {
+        pos++;
+        continue;
+      }
+
+      while (pos < html.length && /\s/.test(html[pos] ?? '')) pos++;
+      if (html[pos] === '=') {
+        pos++;
+        while (pos < html.length && /\s/.test(html[pos] ?? '')) pos++;
+        const q = html[pos];
+        if (q === '"' || q === "'") {
+          pos++;
+          const valStart = pos;
+          while (pos < html.length && html[pos] !== q) pos++;
+          attrs.set(attrName, html.slice(valStart, pos));
+          if (html[pos] === q) pos++;
+        } else {
+          const valStart = pos;
+          while (pos < html.length && !/[\s>]/.test(html[pos] ?? '')) pos++;
+          attrs.set(attrName, html.slice(valStart, pos));
+        }
+      } else {
+        attrs.set(attrName, true);
+      }
+    }
+
+    tags.push({
+      name: tagName,
+      isClosing,
+      isSelfClosing,
+      attrs,
+      startOffset: lt,
+      endOffset: pos,
+      raw: html.slice(lt, pos),
+    });
+    i = pos;
+  }
+
+  return tags;
+}
+
+function getStrAttr(tag: ParsedTag, key: string): string | undefined {
+  const v = tag.attrs.get(key);
+  return typeof v === 'string' ? v : undefined;
+}
+
+export async function scanHtmlFile(filePath: string): Promise<HtmlScanResult> {
+  const html = await fs.readFile(filePath, 'utf-8');
+  const tags = tokenizeHtmlTags(html);
+  const tools: DiscoveredTool[] = [];
+  const patternHits: SourcePatternHit[] = [];
+
+  for (let idx = 0; idx < tags.length; idx++) {
+    const tag = tags[idx]!;
+    if (tag.isClosing) continue;
+
+    // 1. Deprecated toolparamtitle attribute (Chrome 148+)
+    if (tag.attrs.has('toolparamtitle')) {
+      patternHits.push({
+        ruleId: 'WMCP-SPEC-006',
+        filePath,
+        line: lineAt(html, tag.startOffset),
+        column: 1,
+        message: 'HTML attribute "toolparamtitle" was removed in Chrome 148.',
+        snippet: tag.raw.slice(0, 100),
+        recommendation: 'Use standard <label> elements and toolparamdescription instead.',
+      });
+    }
+
+    // 2. Cross-origin <iframe allow="...tools...">
+    if (tag.name === 'iframe') {
+      const allow = getStrAttr(tag, 'allow') ?? '';
+      const src = getStrAttr(tag, 'src') ?? '';
+      if (/\btools\b/i.test(allow) && (/^https?:\/\//i.test(src) || allow.includes('*'))) {
+        patternHits.push({
+          ruleId: 'WMCP-SEC-007',
+          filePath,
+          line: lineAt(html, tag.startOffset),
+          column: 1,
+          message: `Cross-origin iframe grants WebMCP tools permission (src="${src}", allow="${allow}").`,
+          snippet: tag.raw.slice(0, 140),
+          recommendation: 'Restrict allow="tools" strictly to vetted, same-trust-boundary origins or omit it.',
+        });
+      }
+    }
+
+    // 3. Declarative <form toolname="..."> (also supports tool-name / data-toolname / data-tool-name)
+    const toolName =
+      getStrAttr(tag, 'toolname') ??
+      getStrAttr(tag, 'tool-name') ??
+      getStrAttr(tag, 'data-toolname') ??
+      getStrAttr(tag, 'data-tool-name');
+    if (tag.name === 'form' && toolName) {
+      const description =
+        getStrAttr(tag, 'tooldescription') ??
+        getStrAttr(tag, 'tool-description') ??
+        getStrAttr(tag, 'data-tooldescription') ??
+        getStrAttr(tag, 'data-tool-description') ??
+        '';
+      const method = (getStrAttr(tag, 'method') ?? 'GET').toUpperCase();
+      const autoSubmit =
+        tag.attrs.has('toolautosubmit') ||
+        tag.attrs.has('tool-auto-submit') ||
+        tag.attrs.has('data-tool-auto-submit');
+
+      // Collect child tags until </form>
+      const innerTags: ParsedTag[] = [];
+      for (let j = idx + 1; j < tags.length; j++) {
+        const inner = tags[j]!;
+        if (inner.name === 'form' && inner.isClosing) break;
+        innerTags.push(inner);
+      }
+
+      const labelTargets = new Set<string>();
+      for (const t of innerTags) {
+        if (t.name === 'label' && !t.isClosing) {
+          const forId = getStrAttr(t, 'for');
+          if (forId) labelTargets.add(forId);
+        }
+      }
+
+      const properties: Record<string, JsonSchemaObject> = {};
+      const required: string[] = [];
+      const unlabeledInputs: string[] = [];
+
+      for (const f of innerTags) {
+        if (f.isClosing || (f.name !== 'input' && f.name !== 'select' && f.name !== 'textarea')) continue;
+        const fType = (getStrAttr(f, 'type') ?? 'text').toLowerCase();
+        if (fType === 'submit' || fType === 'button' || fType === 'hidden') continue;
+        const fName = getStrAttr(f, 'name');
+        if (!fName) continue;
+
+        const paramDesc = getStrAttr(f, 'toolparamdescription') ?? getStrAttr(f, 'aria-label');
+        const fId = getStrAttr(f, 'id');
+        if (!paramDesc && (!fId || !labelTargets.has(fId))) {
+          unlabeledInputs.push(fName);
+        }
+
+        properties[fName] = {
+          type: fType === 'number' || fType === 'range' ? 'number' : fType === 'checkbox' ? 'boolean' : 'string',
+          description: paramDesc ?? '',
+        };
+        if (f.attrs.has('required')) required.push(fName);
+      }
+
+      tools.push({
+        name: toolName,
+        description,
+        source: 'declarative',
+        filePath,
+        line: lineAt(html, tag.startOffset),
+        column: 1,
+        inputSchema: { type: 'object', properties, required, additionalProperties: false },
+        declarativeAutoSubmit: autoSubmit,
+        declarativeMethod: method,
+        declarativeUnlabeledInputs: unlabeledInputs,
+      });
+    }
+  }
+
+  // 4. Scan inline <script> blocks inside HTML files for imperative registerTool() calls
+  const scriptRe = /<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+  let scriptMatch: RegExpExecArray | null;
+  while ((scriptMatch = scriptRe.exec(html)) !== null) {
+    const body = scriptMatch[1] ?? '';
+    if (!body.trim()) continue;
+    const baseLine = lineAt(html, scriptMatch.index) - 1;
+    const scriptRes = await scanSourceText(filePath, body, ts.ScriptKind.JS);
+    for (const t of scriptRes.tools) {
+      t.line += baseLine;
+      tools.push(t);
+    }
+    for (const h of scriptRes.patternHits) {
+      h.line += baseLine;
+      patternHits.push(h);
+    }
+  }
+
+  return { tools, patternHits };
+}

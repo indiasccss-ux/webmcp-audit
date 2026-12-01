@@ -1,0 +1,5 @@
+node_modules/
+dist/
+*.sarif
+webmcp-audit-report.html
+.DS_Store
