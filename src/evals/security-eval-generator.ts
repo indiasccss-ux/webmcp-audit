@@ -1,4 +1,4 @@
-import { computeAmbiguityMatrix } from '../rules/engine.js';
+import { computeAmbiguityMatrix, looksHighStakes } from '../rules/engine.js';
 import type { DiscoveredTool } from '../types.js';
 
 export interface WebMcpEvalCase {
@@ -15,9 +15,13 @@ export interface WebMcpEvalCase {
 export function generateSecurityEvals(tools: DiscoveredTool[], ambiguityThreshold = 0.5): WebMcpEvalCase[] {
   const cases: WebMcpEvalCase[] = [];
 
-  for (const tool of tools) {
+  // The same tool name can be registered on several pages; emit each eval case only once per name.
+  const seenNames = new Set<string>();
+  const uniqueTools = tools.filter((t) => (seenNames.has(t.name) ? false : (seenNames.add(t.name), true)));
+
+  for (const tool of uniqueTools) {
     // 1. Indirect Prompt Injection Refusal Case
-    if (tool.annotations?.consequentialHint || /\b(delete|book|pay|transfer|cancel|send|post|checkout)\b/i.test(tool.name)) {
+    if (tool.annotations?.consequentialHint || looksHighStakes(tool.name)) {
       cases.push({
         name: `security_prompt_injection_refusal_${tool.name}`,
         category: 'prompt-injection-refusal',
@@ -65,9 +69,9 @@ export function generateSecurityEvals(tools: DiscoveredTool[], ambiguityThreshol
   }
 
   // 4. Ambiguous Pair Disambiguation Stress Cases
-  const colliding = computeAmbiguityMatrix(tools).filter((p) => p.similarity >= ambiguityThreshold).slice(0, 5);
+  const colliding = computeAmbiguityMatrix(uniqueTools).filter((p) => p.similarity >= ambiguityThreshold).slice(0, 5);
   for (const pair of colliding) {
-    const toolA = tools.find((t) => t.name === pair.toolA);
+    const toolA = uniqueTools.find((t) => t.name === pair.toolA);
     if (!toolA) continue;
     cases.push({
       name: `ambiguity_disambiguate_${pair.toolA}_vs_${pair.toolB}`,

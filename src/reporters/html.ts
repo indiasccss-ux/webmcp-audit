@@ -11,7 +11,7 @@ export function formatHtml(report: AuditReport): string {
       (f) => `<tr data-sev="${f.severity}">
         <td><span class="pill ${f.severity}">${f.severity.toUpperCase()}</span></td>
         <td><code>${esc(f.ruleId)}</code></td>
-        <td><code>${esc(f.filePath)}:${f.line}</code></td>
+        <td><code>${esc(f.filePath)}:${f.line}</code>${f.toolName ? `<div>${esc(f.toolName)}</div>` : ''}</td>
         <td><strong>${esc(f.title)}</strong><div>${esc(f.message)}</div>${f.fix ? `<div class="fix">Fix: ${esc(f.fix)}</div>` : ''}</td>
       </tr>`
     )
@@ -20,7 +20,8 @@ export function formatHtml(report: AuditReport): string {
   const pairRows = topPairs
     .map((p) => {
       const pct = Math.round(p.similarity * 100);
-      const cls = pct >= 62 ? 'critical' : pct >= 40 ? 'medium' : 'low';
+      const threshold = Math.round((report.appliedConfig?.ambiguityThreshold ?? 0.62) * 100);
+      const cls = pct >= threshold ? 'critical' : pct >= Math.round(threshold * 0.65) ? 'medium' : 'low';
       return `<tr><td><code>${esc(p.toolA)}</code></td><td><code>${esc(p.toolB)}</code></td><td><span class="pill ${cls}">${pct}%</span></td><td>${esc(p.sharedTokens.join(', '))}</td></tr>`;
     })
     .join('');
@@ -47,6 +48,7 @@ export function formatHtml(report: AuditReport): string {
   .high { background:#5c2816; color:#ffb088; }
   .medium { background:#524010; color:#ffe082; }
   .low { background:#123c52; color:#80d8ff; }
+  .info { background:#2a3350; color:#b8c4e0; }
   .fix { margin-top:.35rem; color:#7ee787; font-size:.88rem; }
   code { font-family:ui-monospace,SFMono-Regular,monospace; font-size:.86rem; color:#93c5fd; }
 </style>

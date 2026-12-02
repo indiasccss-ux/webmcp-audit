@@ -24,6 +24,7 @@ export function formatSarif(report: AuditReport): string {
               shortDescription: { text: r.name },
               fullDescription: { text: r.summary },
               helpUri: r.docsUrl,
+              defaultConfiguration: { level: toSarifLevel(r.defaultSeverity) },
               properties: {
                 tags: ['webmcp', r.domain, ...(r.cwe ? [r.cwe] : [])],
                 precision: 'high',

@@ -1,6 +1,6 @@
 {
   "name": "webmcp-audit",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "description": "Security, Chrome 147-160+ Spec-Compliance, and Failure-Mode CI Auditor for WebMCP (CLI + GitHub Action + SARIF 2.1.0 + webmcp-evals bridge).",
   "license": "Apache-2.0",
   "repository": {

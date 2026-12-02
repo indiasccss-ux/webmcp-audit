@@ -118,6 +118,14 @@ function tokenizeHtmlTags(html: string): ParsedTag[] {
       raw: html.slice(lt, pos),
     });
     i = pos;
+
+    // <script>/<style> bodies are raw text: "<form toolname=...>" inside a JS string or "a < b" must not become tags.
+    if (!isClosing && !isSelfClosing && (tagName === 'script' || tagName === 'style')) {
+      const closeRe = new RegExp(`</${tagName}\\s*>`, 'i');
+      const rest = html.slice(pos);
+      const m = closeRe.exec(rest);
+      i = m ? pos + m.index : html.length;
+    }
   }
 
   return tags;
@@ -130,6 +138,11 @@ function getStrAttr(tag: ParsedTag, key: string): string | undefined {
 
 export async function scanHtmlFile(filePath: string): Promise<HtmlScanResult> {
   const html = await fs.readFile(filePath, 'utf-8');
+  return scanHtmlText(filePath, html);
+}
+
+/** Scan an HTML source string while retaining the caller's source path for findings. */
+export async function scanHtmlText(filePath: string, html: string): Promise<HtmlScanResult> {
   const tags = tokenizeHtmlTags(html);
   const tools: DiscoveredTool[] = [];
   const patternHits: SourcePatternHit[] = [];
@@ -142,6 +155,7 @@ export async function scanHtmlFile(filePath: string): Promise<HtmlScanResult> {
     if (tag.attrs.has('toolparamtitle')) {
       patternHits.push({
         ruleId: 'WMCP-SPEC-006',
+        specCase: 'toolparamtitle',
         filePath,
         line: lineAt(html, tag.startOffset),
         column: 1,
@@ -207,23 +221,55 @@ export async function scanHtmlFile(filePath: string): Promise<HtmlScanResult> {
       const required: string[] = [];
       const unlabeledInputs: string[] = [];
 
-      for (const f of innerTags) {
+      let labelDepth = 0; // inside a wrapping <label> ... <input> ... </label>
+      for (let k = 0; k < innerTags.length; k++) {
+        const f = innerTags[k]!;
+        if (f.name === 'label') {
+          if (f.isClosing) labelDepth = Math.max(0, labelDepth - 1);
+          else if (!f.isSelfClosing) labelDepth++;
+          continue;
+        }
         if (f.isClosing || (f.name !== 'input' && f.name !== 'select' && f.name !== 'textarea')) continue;
-        const fType = (getStrAttr(f, 'type') ?? 'text').toLowerCase();
-        if (fType === 'submit' || fType === 'button' || fType === 'hidden') continue;
+        const fType = f.name === 'input' ? (getStrAttr(f, 'type') ?? 'text').toLowerCase() : f.name;
+        if (fType === 'submit' || fType === 'button' || fType === 'hidden' || fType === 'reset' || fType === 'image') continue;
         const fName = getStrAttr(f, 'name');
         if (!fName) continue;
 
         const paramDesc = getStrAttr(f, 'toolparamdescription') ?? getStrAttr(f, 'aria-label');
         const fId = getStrAttr(f, 'id');
-        if (!paramDesc && (!fId || !labelTargets.has(fId))) {
+        if (!paramDesc && labelDepth === 0 && (!fId || !labelTargets.has(fId))) {
           unlabeledInputs.push(fName);
         }
 
-        properties[fName] = {
+        const schema: JsonSchemaObject = {
           type: fType === 'number' || fType === 'range' ? 'number' : fType === 'checkbox' ? 'boolean' : 'string',
           description: paramDesc ?? '',
         };
+
+        // Honor native HTML constraints so declarative forms aren't reported as "unbounded".
+        const maxLen = Number(getStrAttr(f, 'maxlength'));
+        if (Number.isFinite(maxLen) && getStrAttr(f, 'maxlength') !== undefined) schema.maxLength = maxLen;
+        const minLen = Number(getStrAttr(f, 'minlength'));
+        if (Number.isFinite(minLen) && getStrAttr(f, 'minlength') !== undefined) schema.minLength = minLen;
+        const pattern = getStrAttr(f, 'pattern');
+        if (pattern) schema.pattern = pattern;
+        if (schema.type === 'number') {
+          const min = getStrAttr(f, 'min');
+          const max = getStrAttr(f, 'max');
+          if (min !== undefined && Number.isFinite(Number(min))) schema.minimum = Number(min);
+          if (max !== undefined && Number.isFinite(Number(max))) schema.maximum = Number(max);
+        }
+        if (f.name === 'select') {
+          const values: string[] = [];
+          for (let m = k + 1; m < innerTags.length; m++) {
+            const o = innerTags[m]!;
+            if (o.name === 'select' && o.isClosing) break;
+            if (o.name === 'option' && !o.isClosing) values.push(getStrAttr(o, 'value') ?? '');
+          }
+          if (values.length > 0) schema.enum = values;
+        }
+
+        properties[fName] = schema;
         if (f.attrs.has('required')) required.push(fName);
       }
 
@@ -243,10 +289,15 @@ export async function scanHtmlFile(filePath: string): Promise<HtmlScanResult> {
   }
 
   // 4. Scan inline <script> blocks inside HTML files for imperative registerTool() calls
-  const scriptRe = /<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+  const JS_TYPES = new Set(['', 'module', 'text/javascript', 'application/javascript', 'text/jsx']);
   let scriptMatch: RegExpExecArray | null;
   while ((scriptMatch = scriptRe.exec(html)) !== null) {
-    const body = scriptMatch[1] ?? '';
+    const attrText = scriptMatch[1] ?? '';
+    if (/(^|\s)src\s*=/i.test(attrText)) continue; // external script: nothing inline to parse
+    const typeAttr = /(?:^|\s)type\s*=\s*["']?([^"'\s>]*)/i.exec(attrText)?.[1]?.toLowerCase() ?? '';
+    if (!JS_TYPES.has(typeAttr)) continue; // JSON / importmap / templates are data, not code
+    const body = scriptMatch[2] ?? '';
     if (!body.trim()) continue;
     const baseLine = lineAt(html, scriptMatch.index) - 1;
     const scriptRes = await scanSourceText(filePath, body, ts.ScriptKind.JS);

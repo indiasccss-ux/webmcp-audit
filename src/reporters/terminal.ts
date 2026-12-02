@@ -1,6 +1,6 @@
 import type { AuditReport, Severity } from '../types.js';
 
-const C = {
+const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
   dim: '\x1b[2m',
@@ -10,6 +10,20 @@ const C = {
   green: '\x1b[32m',
   magenta: '\x1b[35m',
 };
+const PLAIN: typeof ANSI = { reset: '', bold: '', dim: '', red: '', yellow: '', cyan: '', green: '', magenta: '' };
+
+export interface TerminalOptions {
+  /** Force ANSI colors on/off. Default: on only for an interactive TTY (honors NO_COLOR / FORCE_COLOR). */
+  color?: boolean;
+}
+
+function shouldUseColor(): boolean {
+  if (process.env.NO_COLOR) return false;
+  if (process.env.FORCE_COLOR && process.env.FORCE_COLOR !== '0') return true;
+  return Boolean(process.stdout.isTTY);
+}
+
+let C: typeof ANSI = ANSI;
 
 function badge(sev: Severity): string {
   switch (sev) {
@@ -21,7 +35,9 @@ function badge(sev: Severity): string {
   }
 }
 
-export function formatTerminal(report: AuditReport): string {
+export function formatTerminal(report: AuditReport, options: TerminalOptions = {}): string {
+  // Plain text when piped or written with --output so files and CI logs don't fill up with escape codes.
+  C = (options.color ?? shouldUseColor()) ? ANSI : PLAIN;
   const lines: string[] = [];
   const scoreLabel =
     report.score.total === null

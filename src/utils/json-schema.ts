@@ -47,8 +47,14 @@ export function validateAgainstSchema(
     if (schema.maxLength !== undefined && value.length > schema.maxLength) {
       errors.push({ path: currentPath, message: `String length ${value.length} > maxLength ${schema.maxLength}` });
     }
-    if (schema.pattern && !new RegExp(schema.pattern).test(value)) {
-      errors.push({ path: currentPath, message: `String does not match pattern /${schema.pattern}/` });
+    if (schema.pattern) {
+      let matches = true;
+      try {
+        matches = new RegExp(schema.pattern).test(value);
+      } catch {
+        errors.push({ path: currentPath, message: `Schema pattern /${schema.pattern}/ is not a valid regular expression` });
+      }
+      if (!matches) errors.push({ path: currentPath, message: `String does not match pattern /${schema.pattern}/` });
     }
   }
 

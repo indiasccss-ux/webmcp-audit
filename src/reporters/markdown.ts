@@ -1,12 +1,16 @@
 import type { AuditReport } from '../types.js';
 
+function mdCell(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
 export function formatMarkdown(report: AuditReport): string {
   const { score } = report;
   const scoreText = score.total === null ? 'N/A (no tools detected)' : `${score.total}/100 (${score.grade})`;
   const rows = report.findings
     .map(
       (f) =>
-        `| **${f.severity.toUpperCase()}** | \`${f.ruleId}\` | \`${f.filePath}:${f.line}\` | ${f.message.replace(/\|/g, '\\|')} |`
+        `| **${f.severity.toUpperCase()}** | \`${f.ruleId}\` | \`${mdCell(f.filePath)}:${f.line}\` | ${mdCell(f.message)} |`
     )
     .join('\n');
 
