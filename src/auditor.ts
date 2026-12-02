@@ -1,14 +1,18 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { scanSourceFile } from './scanners/ast-scanner.js';
+import { createRequire } from 'node:module';
+import { clearSymbolCache, scanSourceFile } from './scanners/ast-scanner.js';
 import { scanHtmlFile } from './scanners/html-scanner.js';
+import { scanSfcFile } from './scanners/sfc-scanner.js';
 import { loadEvalsSchema } from './scanners/evals-loader.js';
 import { evaluateAllRules } from './rules/engine.js';
 import { walkFiles } from './utils/file-walker.js';
-import { loadAuditConfigFile } from './utils/config-loader.js';
+import { loadAuditConfigFile, validateAuditConfig } from './utils/config-loader.js';
 import type { AuditConfig, AuditReport, DiscoveredTool, Finding, ReadinessScore, RuleDomain, Severity, SourcePatternHit } from './types.js';
 
-export const TOOL_VERSION = '0.2.0';
+const require = createRequire(import.meta.url);
+const packageMetadata = require('../package.json') as { version: string };
+export const TOOL_VERSION = packageMetadata.version;
 
 export const DEFAULT_CONFIG: AuditConfig = {
   targetChromeVersion: 160,
@@ -82,8 +86,14 @@ export function computeReadinessScore(findings: Finding[], toolCount?: number): 
   return { total, grade, byDomain, counts };
 }
 
+export const FAIL_ON_VALUES = ['critical', 'high', 'medium', 'low', 'none'] as const;
+
 export function shouldFailCi(findings: Finding[], failOn: Severity | 'none'): boolean {
   if (failOn === 'none') return false;
+  // An unknown value (e.g. "HIGH", "hihg") would make every comparison false and silently pass CI.
+  if (!(failOn in SEVERITY_RANK)) {
+    throw new Error(`Invalid failOn value "${String(failOn)}". Expected one of: ${FAIL_ON_VALUES.join(', ')}`);
+  }
   const threshold = SEVERITY_RANK[failOn];
   return findings.some((f) => SEVERITY_RANK[f.severity] >= threshold);
 }
@@ -94,18 +104,24 @@ export async function runStaticAudit(
   explicitConfigPath?: string
 ): Promise<AuditReport> {
   const absTarget = path.resolve(targetDir);
+  clearSymbolCache(); // never reuse parsed modules from a previous audit in the same process
   const fileConfig = await loadAuditConfigFile(absTarget, explicitConfigPath);
+  // Explicit `undefined` values (e.g. `{ evalsSchemaPath: undefined }`) must not erase file/default settings.
+  const overrides = Object.fromEntries(
+    Object.entries(validateAuditConfig(partialConfig, 'runStaticAudit options')).filter(([, v]) => v !== undefined)
+  ) as Partial<AuditConfig>;
   const config: AuditConfig = {
     ...DEFAULT_CONFIG,
     ...fileConfig,
-    ...partialConfig,
+    ...overrides,
     probe: {
       ...DEFAULT_CONFIG.probe,
       ...(fileConfig.probe ?? {}),
-      ...(partialConfig.probe ?? {}),
+      ...(overrides.probe ?? {}),
     },
   };
-  const codeFiles = await walkFiles(absTarget, new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs']), config.exclude);
+  const codeFiles = await walkFiles(absTarget, new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']), config.exclude);
+  const componentFiles = await walkFiles(absTarget, new Set(['.vue', '.svelte']), config.exclude);
   const htmlFiles = await walkFiles(absTarget, new Set(['.html', '.htm']), config.exclude);
 
   const tools: DiscoveredTool[] = [];
@@ -121,17 +137,29 @@ export async function runStaticAudit(
     tools.push(...res.tools);
     patternHits.push(...res.patternHits);
   }
+  for (const file of componentFiles) {
+    const res = await scanSfcFile(file);
+    tools.push(...res.tools);
+    patternHits.push(...res.patternHits);
+  }
 
-  // Auto-discover evals/schema.json unless explicitly passed
+  // Auto-discover evals/schema.json unless explicitly passed. A missing auto-discovered file is fine, but an
+  // explicitly requested schema that is missing/invalid, or a discovered one that is malformed, must fail loudly.
   let evalsTools: DiscoveredTool[] | null = null;
+  const explicitSchema = Boolean(config.evalsSchemaPath);
   const candidateSchema = config.evalsSchemaPath
     ? path.resolve(config.evalsSchemaPath)
     : path.join(absTarget, 'evals', 'schema.json');
+  let schemaExists = true;
   try {
     await fs.access(candidateSchema);
-    evalsTools = await loadEvalsSchema(candidateSchema);
   } catch {
-    evalsTools = null;
+    schemaExists = false;
+  }
+  if (schemaExists) {
+    evalsTools = await loadEvalsSchema(candidateSchema);
+  } else if (explicitSchema) {
+    throw new Error(`webmcp-evals schema not found: ${candidateSchema}`);
   }
 
   // If scanning a schema-only folder (no source tools), audit evals/schema.json directly
@@ -150,13 +178,19 @@ export async function runStaticAudit(
     }
   }
 
+  for (const t of activeTools) {
+    if (path.isAbsolute(t.filePath)) {
+      t.filePath = path.relative(absTarget, t.filePath).replace(/\\/g, '/') || path.basename(t.filePath);
+    }
+  }
+
   findings.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.ruleId.localeCompare(b.ruleId));
 
   return {
     toolVersion: TOOL_VERSION,
     timestamp: new Date().toISOString(),
     target: targetDir,
-    scannedFiles: codeFiles.length + htmlFiles.length,
+    scannedFiles: codeFiles.length + htmlFiles.length + componentFiles.length,
     tools: activeTools,
     ambiguityMatrix,
     findings,

@@ -10,9 +10,9 @@ inputs:
     required: false
     default: '.'
   fail-on:
-    description: 'Minimum severity to fail CI (critical | high | medium | low | none)'
+    description: 'Optional minimum severity to fail CI (critical | high | medium | low | none). When omitted, the project config or auditor default is used.'
     required: false
-    default: 'high'
+    default: ''
   sarif-file:
     description: 'Path to write SARIF 2.1.0 report for GitHub Code Scanning'
     required: false
@@ -55,26 +55,40 @@ runs:
         INPUT_EVALS_SCHEMA: ${{ inputs.evals-schema }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        if [ ! -f "$ACTION_PATH/dist/index.js" ] && [ -f "$ACTION_PATH/package.json" ]; then
-          (cd "$ACTION_PATH" && npm ci && npm run build)
-        fi
-
         if [ -f "$ACTION_PATH/dist/index.js" ]; then
           AUDIT_PKG="$ACTION_PATH/dist/index.js"
+        elif [ -f "$ACTION_PATH/package.json" ] && [ -f "$ACTION_PATH/package-lock.json" ]; then
+          # Build from a temporary staging copy. Never install dependencies or emit dist/ into
+          # the caller's project workspace when the action is referenced via a local path.
+          BUILD_DIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/webmcp-audit-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+          rm -rf "$BUILD_DIR"
+          mkdir -p "$BUILD_DIR"
+          cp "$ACTION_PATH/package.json" "$ACTION_PATH/package-lock.json" "$ACTION_PATH/tsconfig.json" "$BUILD_DIR/"
+          cp -R "$ACTION_PATH/src" "$BUILD_DIR/src"
+          (cd "$BUILD_DIR" && npm ci && npm run build)
+          AUDIT_PKG="$BUILD_DIR/dist/index.js"
         else
-          npm install --no-save webmcp-audit@0.2.0
-          AUDIT_PKG="webmcp-audit"
+          echo "::error::webmcp-audit action requires dist/index.js or the source files with package.json and package-lock.json."
+          exit 1
         fi
 
         AUDIT_PKG="$AUDIT_PKG" node --input-type=module -e '
           import fs from "node:fs";
-          const mod = await import(process.env.AUDIT_PKG);
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+          // Absolute filesystem paths must be imported as file:// URLs (required on Windows runners);
+          // a bare package name is resolved from node_modules.
+          const spec = process.env.AUDIT_PKG;
+          const mod = await import(path.isAbsolute(spec) ? pathToFileURL(spec).href : spec);
           const target = process.env.INPUT_PATH || ".";
-          const failOn = process.env.INPUT_FAIL_ON || "high";
+          const failOnInput = process.env.INPUT_FAIL_ON || undefined;
           const schemaPath = process.env.INPUT_EVALS_SCHEMA || undefined;
           const sarifFile = process.env.INPUT_SARIF_FILE || "webmcp-audit.sarif";
+          const overrides = { evalsSchemaPath: schemaPath };
+          if (failOnInput) overrides.failOn = failOnInput;
 
-          const report = await mod.runStaticAudit(target, { failOn, evalsSchemaPath: schemaPath });
+          const report = await mod.runStaticAudit(target, overrides);
+          const failOn = report.appliedConfig?.failOn || "high";
           fs.writeFileSync(sarifFile, mod.formatSarif(report), "utf-8");
 
           if (process.env.GITHUB_STEP_SUMMARY) {
@@ -86,8 +100,9 @@ runs:
           }
 
           process.stdout.write(mod.formatTerminal(report));
+          // exitCode (not process.exit) lets stdout flush completely before the step ends
           if (mod.shouldFailCi(report.findings, failOn)) {
-            process.exit(1);
+            process.exitCode = 1;
           }
         '
 

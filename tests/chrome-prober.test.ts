@@ -42,6 +42,31 @@ describe('probeLiveUrl', () => {
     expect(res.findings.some((f) => f.severity === 'critical' && f.toolName === 'hang_tool')).toBe(true);
   });
 
+  it('aborts a supported tool execution when the probe timeout is reached', async () => {
+    let observedAbort = false;
+    const res = await probeLiveUrl({
+      url: 'http://localhost:4173',
+      fuzz: true,
+      config: { ...DEFAULT_CONFIG, probe: { timeoutMs: 20, maxOutputChars: 100, allowFuzzTools: [] } },
+      sessionFactory: async () => ({
+        async discoverTools() {
+          return [{
+            name: 'wait_for_data', description: 'Read data', supportsAbortSignal: true,
+            annotations: { readOnlyHint: true },
+            async execute(_args, options?) {
+              return new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener('abort', () => { observedAbort = true; reject(new Error('aborted')); }, { once: true });
+              });
+            },
+          }];
+        },
+        async close() {},
+      }),
+    });
+    expect(observedAbort).toBe(true);
+    expect(res.findings.some((f) => f.title.includes('Timeout'))).toBe(true);
+  });
+
   it('skips consequential tools during --fuzz and reports unhandled execution errors', async () => {
     let consequentialRan = false;
     const res = await probeLiveUrl({

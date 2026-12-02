@@ -76,8 +76,8 @@ export const RULE_CATALOG: Record<string, RuleDefinition> = {
     name: 'Removed navigator.modelContext API',
     domain: 'spec-drift',
     defaultSeverity: 'critical',
-    summary: 'navigator.modelContext was deprecated in Chrome 150 (150.0.7861.0) and removed in Chrome 152 (152.0.7943.0). Migrate to document.modelContext.',
-    chromeVersion: '152+',
+    summary: 'navigator.modelContext is deprecated from Chrome 150 and removed from Chrome 152. Migrate to document.modelContext.',
+    chromeVersion: '150+ (removed 152+)',
     docsUrl: CHROME_UPDATES_DOCS,
   },
   'WMCP-SPEC-002': {

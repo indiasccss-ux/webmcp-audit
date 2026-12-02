@@ -40,6 +40,8 @@ export interface DiscoveredTool {
   annotations?: ToolAnnotations | null;
   exposedTo?: string[];
   hasAbortSignalOption?: boolean;
+  /** True when registration goes through a wrapper whose options forwarding cannot be resolved statically. */
+  abortSignalOptionUnknown?: boolean;
   isAwaited?: boolean;
   executeUsesSignal?: boolean;
   executeIsAsync?: boolean;
@@ -49,8 +51,11 @@ export interface DiscoveredTool {
   declarativeUnlabeledInputs?: string[];
 }
 
+export type SpecCase = 'removed-context-method' | 'unregister-tool' | 'toolparamtitle' | 'legacy-tool-event';
+
 export interface SourcePatternHit {
   ruleId: string;
+  specCase?: SpecCase;
   filePath: string;
   line: number;
   column: number;
@@ -79,6 +84,7 @@ export interface RuleDefinition {
 
 export interface Finding {
   ruleId: string;
+  specCase?: SpecCase;
   domain: RuleDomain;
   severity: Severity;
   title: string;

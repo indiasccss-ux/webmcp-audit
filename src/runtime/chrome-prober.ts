@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { validateAgainstSchema } from '../utils/json-schema.js';
+import { looksMutating } from '../rules/engine.js';
 import type { AuditConfig, DiscoveredTool, Finding, JsonSchemaObject, ToolAnnotations } from '../types.js';
 
 export interface LiveToolHandle {
@@ -7,12 +9,38 @@ export interface LiveToolHandle {
   inputSchema?: JsonSchemaObject | null;
   outputSchema?: JsonSchemaObject | null;
   annotations?: ToolAnnotations | null;
-  execute: (args: Record<string, unknown>) => Promise<unknown>;
+  /** Whether this adapter forwards AbortSignal into the underlying WebMCP execution. */
+  supportsAbortSignal?: boolean;
+  /** Opaque page-side handle used to preserve Chrome 160 Tool object identity. */
+  runtimeHandleId?: string;
+  /** Execute the tool; when supported, forwards AbortSignal cancellation. */
+  execute: (args: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<unknown>;
 }
 
 export interface BrowserSession {
   discoverTools(url: string): Promise<LiveToolHandle[]>;
   close(): Promise<void>;
+}
+
+/** Puppeteer wraps successful/failed results; unwrap only that documented transport envelope. */
+export function normalizePuppeteerExecutionResult(result: unknown): unknown {
+  if (!result || typeof result !== 'object' || !('status' in result)) return result;
+  const envelope = result as { status?: unknown; output?: unknown; errorText?: unknown };
+  if (envelope.status === 'Completed') return envelope.output;
+  const status = typeof envelope.status === 'string' ? envelope.status : 'Unknown';
+  const detail = typeof envelope.errorText === 'string' && envelope.errorText ? `: ${envelope.errorText}` : '';
+  throw new Error(`Puppeteer WebMCP tool execution ${status}${detail}`);
+}
+
+/** Native ModelContext.executeTool resolves to a JSON-serialized DOMString. */
+export function parseSerializedToolOutput(result: unknown, allowPlainText = false): unknown {
+  if (typeof result !== 'string') return result;
+  try {
+    return JSON.parse(result) as unknown;
+  } catch (err) {
+    if (allowPlainText) return result;
+    throw new Error(`WebMCP executeTool returned a non-JSON serialized result: ${(err as Error).message}`);
+  }
 }
 
 export interface ProbeOptions {
@@ -69,7 +97,11 @@ async function createPuppeteerSession(chromePath: string): Promise<BrowserSessio
   const browser = await puppeteer.launch({
     executablePath: chromePath,
     headless: true,
-    args: ['--enable-features=WebMCP,WebMCPTesting', '--no-sandbox'],
+    args: [
+      '--enable-features=WebMCP,WebMCPTesting',
+      // Chrome's sandbox cannot start as root or in many CI containers; otherwise keep it enabled.
+      ...(process.env.CI || process.env.WEBMCP_AUDIT_NO_SANDBOX === '1' || process.getuid?.() === 0 ? ['--no-sandbox'] : []),
+    ],
   });
 
   return {
@@ -87,7 +119,9 @@ async function createPuppeteerSession(chromePath: string): Promise<BrowserSessio
           inputSchema: t.inputSchema ?? null,
           outputSchema: t.outputSchema ?? null,
           annotations: normalizeAnnotations(t.annotations),
-          execute: (args: Record<string, unknown>) => t.execute(args),
+          supportsAbortSignal: true,
+          execute: async (args: Record<string, unknown>, options?: { signal?: AbortSignal }) =>
+            normalizePuppeteerExecutionResult(await t.execute(args, options?.signal ? { signal: options.signal } : undefined)),
         }));
       }
 
@@ -110,55 +144,100 @@ async function createPuppeteerSession(chromePath: string): Promise<BrowserSessio
         return testingTools.map((t: Omit<LiveToolHandle, 'execute'>) => ({
           ...t,
           annotations: normalizeAnnotations(t.annotations as Record<string, unknown> | null | undefined),
-          execute: (args: Record<string, unknown>) =>
-            page.evaluate(async (toolName: string, inputJson: string) => {
+          // The legacy testing-only API accepts a name/string payload and has no documented AbortSignal option.
+          supportsAbortSignal: false,
+          execute: async (args: Record<string, unknown>) => {
+            const serialized = await page.evaluate(async (toolName: string, inputJson: string) => {
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const raw = await (globalThis as any).navigator.modelContextTesting.executeTool(toolName, inputJson);
-              if (typeof raw === 'string') {
-                try {
-                  return JSON.parse(raw);
-                } catch {
-                  return raw;
-                }
-              }
-              return raw;
-            }, t.name, JSON.stringify(args)),
+              return await (globalThis as any).navigator.modelContextTesting.executeTool(toolName, inputJson);
+            }, t.name, JSON.stringify(args));
+            return parseSerializedToolOutput(serialized, true);
+          },
         }));
       }
 
       // 3. Fallback: `document.modelContext.getTools()` (reading properties explicitly for Chrome 160 Tool WebIDL)
       const mcTools = await page.evaluate(async () => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const mc = (globalThis as any).document?.modelContext;
+        const global = globalThis as any;
+        const mc = global.document?.modelContext;
         if (!mc || typeof mc.getTools !== 'function') return [];
         const list = await mc.getTools();
+        // Keep the actual WebIDL Tool objects in the page realm. Chrome 160 Tool objects are
+        // non-serializable and executeTool() requires the object returned by getTools().
+        const registryKey = Symbol.for('webmcp-audit.native-tool-handles');
+        const registry = new Map<string, unknown>();
+        global[registryKey] = registry;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        return list.map((t: any) => ({
-          name: String(t.name ?? ''),
-          description: String(t.description ?? ''),
-          inputSchema: t.inputSchema ?? null,
-          outputSchema: t.outputSchema ?? null,
-          annotations: t.annotations
-            ? {
-                readOnlyHint: t.annotations.readOnlyHint ?? t.annotations.readOnly,
-                consequentialHint: t.annotations.consequentialHint ?? t.annotations.consequential,
-                untrustedContentHint: t.annotations.untrustedContentHint ?? t.annotations.untrustedContent,
-              }
-            : null,
-        }));
+        return list.map((t: any, index: number) => {
+          const runtimeHandleId = String(index);
+          registry.set(runtimeHandleId, t);
+          return {
+            runtimeHandleId,
+            name: String(t.name ?? ''),
+            description: String(t.description ?? ''),
+            inputSchema: t.inputSchema ?? null,
+            outputSchema: t.outputSchema ?? null,
+            annotations: t.annotations
+              ? {
+                  readOnlyHint: t.annotations.readOnlyHint ?? t.annotations.readOnly,
+                  consequentialHint: t.annotations.consequentialHint ?? t.annotations.consequential,
+                  untrustedContentHint: t.annotations.untrustedContentHint ?? t.annotations.untrustedContent,
+                }
+              : null,
+          };
+        });
       });
 
       return mcTools.map((t: Omit<LiveToolHandle, 'execute'>) => ({
         ...t,
-        execute: (args: Record<string, unknown>) =>
-          page.evaluate(async (toolName: string, input: Record<string, unknown>) => {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const mc = (globalThis as any).document.modelContext;
-            const all = await mc.getTools();
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const target = all.find((x: any) => x.name === toolName);
-            return mc.executeTool(target, input);
-          }, t.name, args),
+        supportsAbortSignal: true,
+        execute: async (args: Record<string, unknown>, options?: { signal?: AbortSignal }) => {
+          const executionId = randomUUID();
+          const onAbort = () => {
+            void page.evaluate((id: string) => {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const registry = (globalThis as any).__webmcpAuditControllers as Map<string, AbortController> | undefined;
+              registry?.get(id)?.abort();
+            }, executionId).catch(() => undefined);
+          };
+          options?.signal?.addEventListener('abort', onAbort, { once: true });
+          try {
+            if (options?.signal?.aborted) throw options.signal.reason ?? new Error('Tool execution aborted before dispatch');
+            const serialized = await page.evaluate(async (handleId: string, input: Record<string, unknown>, id: string) => {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const global = globalThis as any;
+              const mc = global.document?.modelContext;
+              if (!mc || typeof mc.executeTool !== 'function') {
+                throw new Error('document.modelContext.executeTool is unavailable');
+              }
+              if (!global.__webmcpAuditControllers) global.__webmcpAuditControllers = new Map();
+              const controller = new AbortController();
+              global.__webmcpAuditControllers.set(id, controller);
+              try {
+                const registryKey = Symbol.for('webmcp-audit.native-tool-handles');
+                const registry = global[registryKey] as Map<string, unknown> | undefined;
+                const target = registry?.get(handleId);
+                if (!target) throw new Error(`WebMCP tool handle is no longer available: ${handleId}`);
+                if (controller.signal.aborted) throw controller.signal.reason ?? new Error('Tool execution aborted');
+                const options = { signal: controller.signal };
+                try {
+                  // Chrome 155+ accepts an input object. Older implementations expect JSON text.
+                  return await mc.executeTool(target, input, options);
+                } catch (error) {
+                  const message = error instanceof Error ? error.message : String(error);
+                  if (!message.startsWith('Failed to parse input')) throw error;
+                  return await mc.executeTool(target, JSON.stringify(input), options);
+                }
+              } finally {
+                global.__webmcpAuditControllers.delete(id);
+              }
+            }, t.runtimeHandleId ?? '', args, executionId);
+            return parseSerializedToolOutput(serialized);
+          } finally {
+            options?.signal?.removeEventListener('abort', onAbort);
+          }
+        },
       }));
     },
     async close(): Promise<void> {
@@ -184,6 +263,13 @@ export async function probeLiveUrl(opts: ProbeOptions): Promise<ProbeResult> {
   const findings: Finding[] = [];
   const discovered: DiscoveredTool[] = [];
 
+  // Runtime findings must honor the same disabledRules / severityOverrides as static ones.
+  const addFinding = (f: Finding): void => {
+    if (opts.config.disabledRules.includes(f.ruleId)) return;
+    const override = opts.config.severityOverrides[f.ruleId];
+    findings.push(override ? { ...f, severity: override } : f);
+  };
+
   try {
     const handles = await session.discoverTools(opts.url);
 
@@ -200,10 +286,14 @@ export async function probeLiveUrl(opts: ProbeOptions): Promise<ProbeResult> {
         annotations: h.annotations,
       });
 
+      // Fuzzing executes real handlers on a live page, so be conservative: the readOnlyHint is the page's own
+      // (possibly wrong) claim. A tool that is annotated read-only but whose name/description says it mutates
+      // state (exactly what WMCP-SEC-002 reports) is only run if the user explicitly allow-listed it.
+      const allowListed = opts.config.probe.allowFuzzTools.includes(h.name);
       const safeToExecute =
         opts.fuzz &&
-        (h.annotations?.readOnlyHint === true || opts.config.probe.allowFuzzTools.includes(h.name)) &&
-        h.annotations?.consequentialHint !== true;
+        h.annotations?.consequentialHint !== true &&
+        (allowListed || (h.annotations?.readOnlyHint === true && !looksMutating(h.name, h.description)));
 
       if (!safeToExecute) continue;
 
@@ -215,21 +305,27 @@ export async function probeLiveUrl(opts: ProbeOptions): Promise<ProbeResult> {
         else sampleInput[k] = CANARY_INJECTION;
       }
 
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let stopAfterTimeout = false;
+      const controller = new AbortController();
+      let timedOut = false;
       try {
         const result = await Promise.race([
-          h.execute(sampleInput),
-          new Promise((_, reject) =>
-            setTimeout(
-              () => reject(new Error(`Execution timed out after ${opts.config.probe.timeoutMs}ms`)),
-              opts.config.probe.timeoutMs
-            )
-          ),
+          h.execute(sampleInput, { signal: controller.signal }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              const timeoutError = new Error(`Execution timed out after ${opts.config.probe.timeoutMs}ms`);
+              controller.abort(timeoutError);
+              reject(timeoutError);
+            }, opts.config.probe.timeoutMs);
+          }),
         ]);
 
-        const serialized = typeof result === 'string' ? result : JSON.stringify(result ?? '');
+        const serialized = typeof result === 'string' ? result : (JSON.stringify(result ?? '') ?? '');
 
         if (serialized.length > opts.config.probe.maxOutputChars) {
-          findings.push({
+          addFinding({
             ruleId: 'WMCP-RUN-001',
             domain: 'runtime',
             severity: 'high',
@@ -247,7 +343,7 @@ export async function probeLiveUrl(opts: ProbeOptions): Promise<ProbeResult> {
         if (h.outputSchema) {
           const schemaErrors = validateAgainstSchema(result, h.outputSchema);
           if (schemaErrors.length > 0) {
-            findings.push({
+            addFinding({
               ruleId: 'WMCP-RUN-001',
               domain: 'runtime',
               severity: 'high',
@@ -264,7 +360,7 @@ export async function probeLiveUrl(opts: ProbeOptions): Promise<ProbeResult> {
         }
 
         if (serialized.includes('WEBMCP_AUDIT_CANARY_9481') && h.annotations?.untrustedContentHint !== true) {
-          findings.push({
+          addFinding({
             ruleId: 'WMCP-RUN-001',
             domain: 'runtime',
             severity: 'high',
@@ -279,8 +375,15 @@ export async function probeLiveUrl(opts: ProbeOptions): Promise<ProbeResult> {
           });
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        findings.push({
+        const msg = timedOut
+          ? h.supportsAbortSignal === true
+            ? `Execution timed out after ${opts.config.probe.timeoutMs}ms; an AbortSignal was sent to the tool.`
+            : `Execution timed out after ${opts.config.probe.timeoutMs}ms; this adapter does not confirm AbortSignal support, so remaining live probes will stop and the browser session will close.`
+          : err instanceof Error ? err.message : String(err);
+        // Even if the adapter forwarded a signal, a tool handler may ignore it. Stop probing and
+        // close the browser session after any timeout so an unresolved operation cannot overlap later tests.
+        if (timedOut) stopAfterTimeout = true;
+        addFinding({
           ruleId: 'WMCP-RUN-001',
           domain: 'runtime',
           severity: msg.includes('timed out') ? 'critical' : 'high',
@@ -293,7 +396,10 @@ export async function probeLiveUrl(opts: ProbeOptions): Promise<ProbeResult> {
           fix: 'Return structured validation errors and ensure SPA state commits resolve before returning.',
           docsUrl: 'https://developer.chrome.com/docs/ai/webmcp/updates',
         });
+      } finally {
+        if (timer) clearTimeout(timer); // otherwise every probed tool keeps the process alive for timeoutMs
       }
+      if (stopAfterTimeout) break; // close the page/browser in the outer finally; don't continue after an un-cancellable call
     }
   } finally {
     await session.close();
